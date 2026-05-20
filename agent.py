@@ -1,0 +1,124 @@
+from langchain_ollama import ChatOllama
+from tools import ALL_TOOLS
+import json
+import re
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+def build_agent():
+    """Build a custom agent that works with Ollama by manually parsing tool calls from text."""
+    
+    llm = ChatOllama(
+        model="mistral",
+        temperature=0,
+    )
+
+    class OllamaAgentExecutor:
+        def __init__(self, llm, tools):
+            self.llm = llm
+            self.tools = {t.name: t for t in tools}
+            self.max_iterations = 10
+
+        def invoke(self, inputs):
+            messages = inputs.get("messages", [])
+            if not messages:
+                query = inputs.get("input", "")
+            else:
+                query = messages[0].get("content", "") if isinstance(messages[0], dict) else str(messages[0])
+            
+            thought_action_log = ""
+            
+            for iteration in range(self.max_iterations):
+                # Costruisci il prompt con il ReAct format
+                tools_list = "\n".join([f"- {t.name}: {t.description}" for t in ALL_TOOLS])
+                
+                full_prompt = f"""Sei un assistente intelligente che risolve compiti usando questi strumenti:
+
+{tools_list}
+
+Usa questo ESATTO formato per rispondere:
+
+Thought: Pensa a quale azione intraprendere
+Action: Il nome dello strumento da usare
+Action Input: {{il json input per lo strumento}}
+Observation: Il risultato dello strumento
+... (ripeti se necessario)
+Thought: Ho la risposta finale
+Final Answer: La risposta in italiano per l'utente
+
+{f"Precedenti azioni:" + thought_action_log if thought_action_log else ""}
+
+Domanda: {query}"""
+                
+                logger.info(f"[Iter {iteration}] Calling LLM...")
+                response = self.llm.invoke(full_prompt)
+                text = response.content
+                logger.info(f"[Iter {iteration}] LLM response: {text[:200]}")
+                
+                # Parse della risposta - migliorato per JSON complessi
+                action_match = re.search(r"Action:\s*(\w+)", text, re.IGNORECASE)
+                # Estrai tutto da Action Input fino alla fine o alla prossima sezione
+                action_input_match = re.search(
+                    r"Action Input:\s*(\{.+?)(?=\n\s*Observation:|$)",
+                    text,
+                    re.IGNORECASE | re.DOTALL
+                )
+                final_answer_match = re.search(r"Final Answer:\s*(.+?)(?=\n\nThought|\Z)", text, re.IGNORECASE | re.DOTALL)
+                
+                thought_action_log += f"\n{text}\n"
+                
+                # Check for valid action
+                valid_action = None
+                if action_match:
+                    potential_action = action_match.group(1).strip()
+                    # Check if it's a real tool
+                    if potential_action in self.tools:
+                        valid_action = potential_action
+                    else:
+                        logger.info(f"[Iter {iteration}] Action '{potential_action}' not in tools")
+                
+                if final_answer_match and not valid_action:
+                    # Solo se non abbiamo un'azione valida, considera il final answer
+                    logger.info(f"[Iter {iteration}] Final answer found")
+                    return {"output": final_answer_match.group(1).strip()}
+                
+                if valid_action and action_input_match:
+                    action = valid_action
+                    action_input_str = action_input_match.group(1).strip()
+                    
+                    logger.info(f"[Iter {iteration}] Action: {action}, Input: {action_input_str[:100]}")
+                    
+                    try:
+                        action_input = json.loads(action_input_str)
+                    except json.JSONDecodeError:
+                        logger.warning(f"[Iter {iteration}] Failed to parse JSON: {action_input_str}")
+                        action_input = {"text": action_input_str}
+                    
+                    # Esegui il tool
+                    if action in self.tools:
+                        tool = self.tools[action]
+                        try:
+                            logger.info(f"[Iter {iteration}] Executing tool '{action}' with input {action_input}")
+                            observation = tool.func(**action_input)
+                            logger.info(f"[Iter {iteration}] Tool result: {observation[:200]}")
+                            thought_action_log += f"Observation: {observation}\n"
+                        except TypeError as e:
+                            logger.error(f"[Iter {iteration}] Tool call error: {e}")
+                            thought_action_log += f"Observation: Errore nel tool: parametri non corretti - {e}\n"
+                        except Exception as e:
+                            logger.error(f"[Iter {iteration}] Tool error: {e}", exc_info=True)
+                            thought_action_log += f"Observation: Errore nel tool: {e}\n"
+                    else:
+                        logger.warning(f"[Iter {iteration}] Tool '{action}' not found in {list(self.tools.keys())}")
+                        thought_action_log += f"Observation: Tool '{action}' non trovato. Strumenti disponibili: {list(self.tools.keys())}\n"
+                else:
+                    logger.info(f"[Iter {iteration}] No action/input found, checking for final answer")
+                    if text.strip() and len(text) > 50:
+                        return {"output": text}
+            
+            logger.warning(f"Max iterazioni ({self.max_iterations}) raggiunto")
+            return {"output": "Max iterazioni raggiunto senza risposta finale"}
+    
+    return OllamaAgentExecutor(llm=llm, tools=ALL_TOOLS)
