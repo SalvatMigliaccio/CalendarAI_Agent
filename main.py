@@ -16,11 +16,13 @@ def run(query: str) -> None:
     print(f"\n{'─'*60}\n  QUERY: {query}\n{'─'*60}")
     result = agent.invoke({"messages": [{"role": "user", "content": query}]})
 
-    output = "Nessuna risposta generata."
-    for msg in reversed(result.get("messages", [])):
-        if isinstance(msg, AIMessage):
-            output = msg.content
-            break
+    output = result.get("output", "")
+    if not output:
+        output = "Nessuna risposta generata."
+        for msg in reversed(result.get("messages", [])):
+            if isinstance(msg, AIMessage):
+                output = msg.content
+                break
 
     print(f"\n  RISPOSTA FINALE: {output}\n")
 

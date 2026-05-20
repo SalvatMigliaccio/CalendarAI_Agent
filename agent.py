@@ -57,27 +57,28 @@ Domanda: {query}"""
                 text = response.content
                 logger.info(f"[Iter {iteration}] LLM response: {text[:200]}")
                 
-                # Parse della risposta - migliorato per JSON complessi
-                action_match = re.search(r"Action:\s*(\w+)", text, re.IGNORECASE)
+                # Parse della risposta - supporta anche frasi tipo "Utilizza create_calendar_event"
+                action_line_match = re.search(r"Action:\s*(.+)", text, re.IGNORECASE)
                 # Estrai tutto da Action Input fino alla fine o alla prossima sezione
                 action_input_match = re.search(
                     r"Action Input:\s*(\{.+?)(?=\n\s*Observation:|$)",
                     text,
                     re.IGNORECASE | re.DOTALL
                 )
-                final_answer_match = re.search(r"Final Answer:\s*(.+?)(?=\n\nThought|\Z)", text, re.IGNORECASE | re.DOTALL)
+                final_answer_match = re.search(r"Final Answer:\s*(.+)", text, re.IGNORECASE | re.DOTALL)
                 
                 thought_action_log += f"\n{text}\n"
                 
                 # Check for valid action
                 valid_action = None
-                if action_match:
-                    potential_action = action_match.group(1).strip()
-                    # Check if it's a real tool
-                    if potential_action in self.tools:
-                        valid_action = potential_action
-                    else:
-                        logger.info(f"[Iter {iteration}] Action '{potential_action}' not in tools")
+                if action_line_match:
+                    action_line = action_line_match.group(1).strip()
+                    for tool_name in self.tools.keys():
+                        if re.search(rf"\b{re.escape(tool_name)}\b", action_line):
+                            valid_action = tool_name
+                            break
+                    if not valid_action:
+                        logger.info(f"[Iter {iteration}] Action line '{action_line}' has no known tool")
                 
                 if final_answer_match and not valid_action:
                     # Solo se non abbiamo un'azione valida, considera il final answer
