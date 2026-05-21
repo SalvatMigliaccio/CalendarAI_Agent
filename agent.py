@@ -29,6 +29,9 @@ def build_agent():
                 query = messages[0].get("content", "") if isinstance(messages[0], dict) else str(messages[0])
             
             thought_action_log = ""
+            last_action_signature = None
+            repeated_action_count = 0
+            last_observation = ""
             
             for iteration in range(self.max_iterations):
                 # Costruisci il prompt con il ReAct format
@@ -53,7 +56,13 @@ Final Answer: La risposta in italiano per l'utente
 Domanda: {query}"""
                 
                 logger.info(f"[Iter {iteration}] Calling LLM...")
-                response = self.llm.invoke(full_prompt)
+                try:
+                    response = self.llm.invoke(full_prompt)
+                except KeyboardInterrupt:
+                    logger.warning("LLM call interrupted by user")
+                    if last_observation:
+                        return {"output": last_observation}
+                    return {"output": "Esecuzione interrotta dall'utente."}
                 text = response.content
                 logger.info(f"[Iter {iteration}] LLM response: {text[:200]}")
                 
@@ -101,10 +110,28 @@ Domanda: {query}"""
                     if action in self.tools:
                         tool = self.tools[action]
                         try:
+                            action_signature = f"{action}:{json.dumps(action_input, sort_keys=True, ensure_ascii=False)}"
+                            if action_signature == last_action_signature:
+                                repeated_action_count += 1
+                            else:
+                                repeated_action_count = 0
+                                last_action_signature = action_signature
+
+                            if repeated_action_count >= 1:
+                                logger.warning(f"[Iter {iteration}] Repeated action detected, stopping loop: {action_signature}")
+                                if last_observation:
+                                    return {"output": last_observation}
+                                return {"output": "Ho rilevato un loop di azioni ripetute e ho interrotto l'esecuzione."}
+
                             logger.info(f"[Iter {iteration}] Executing tool '{action}' with input {action_input}")
                             observation = tool.func(**action_input)
+                            last_observation = observation
                             logger.info(f"[Iter {iteration}] Tool result: {observation[:200]}")
                             thought_action_log += f"Observation: {observation}\n"
+
+                            # Se l'evento calendario e stato creato, termina subito per evitare duplicati.
+                            if action == "create_calendar_event" and observation.startswith("Evento '"):
+                                return {"output": observation}
                         except TypeError as e:
                             logger.error(f"[Iter {iteration}] Tool call error: {e}")
                             thought_action_log += f"Observation: Errore nel tool: parametri non corretti - {e}\n"
